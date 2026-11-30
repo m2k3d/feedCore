@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,13 +10,17 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"syscall"
 
 	"github.com/m2k3d/feedCore/src/scheduling"
+	"github.com/m2k3d/feedCore/src/storage"
 )
 
 const usage = `Usage:
   feedcore schedule set <interval>
   feedcore schedule show
+  feedcore db check
   feedcore run
 
 Use a positive duration such as 30m or 2h.
@@ -39,6 +44,16 @@ func main() {
 func run(args []string) error {
 	if len(args) == 1 && args[0] == "run" {
 		return runScheduler()
+	}
+	if len(args) == 2 && args[0] == "db" && args[1] == "check" {
+		return withPostgres(func(ctx context.Context, db *sql.DB) error {
+			var count int64
+			if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sources").Scan(&count); err != nil {
+				return fmt.Errorf("read sources: %w", err)
+			}
+			_, err := fmt.Printf("PostgreSQL ready. Sources: %d\n", count)
+			return err
+		})
 	}
 
 	if len(args) < 2 || args[0] != "schedule" {
@@ -97,11 +112,29 @@ func runScheduler() error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	return scheduling.Run(ctx, interval, func(context.Context) {
-		log.Print("scheduled task started")
+	return withPostgres(func(ctx context.Context, _ *sql.DB) error {
+		return scheduling.Run(ctx, interval, func(context.Context) {
+			log.Print("scheduled task started")
+		})
 	})
+}
+
+func withPostgres(use func(context.Context, *sql.DB) error) (err error) {
+	dsn := strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	if dsn == "" {
+		return errors.New("set DATABASE_URL to connect to an existing PostgreSQL database")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	db, err := storage.OpenPostgres(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, db.Close())
+	}()
+	return use(ctx, db)
 }
 
 func scheduleConfigPath() (string, error) {

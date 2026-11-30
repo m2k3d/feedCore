@@ -1,3 +1,4 @@
+// тесты не прроверенны человеком 1.12.26
 package scheduling
 
 import (
